@@ -88,15 +88,16 @@ def update_state(state: np.ndarray, dx: np.ndarray) -> np.ndarray:
     Takes in a list of states which contains a series of 4x4 matrices, and an increment
     which is a series of vectors in se(3) and applies them to the states
     """
+    new_state = state.copy()
     N = state.shape[1] // 4
     dx = dx.reshape(N, 6)  # (N, 6)
 
     for i in range(N):
         T_i = state[:, i * 4 : i * 4 + 4]  # (4,4)
         xi_i = dx[i]  # (6,)
-        state[:, i * 4 : i * 4 + 4] = T_i @ pin.exp6(pin.Motion(xi_i)).homogeneous
+        new_state[:, i * 4 : i * 4 + 4] = T_i @ pin.exp6(pin.Motion(xi_i)).homogeneous
 
-    return state
+    return new_state
 
 
 def compute_cost(states, edges) -> float:
@@ -165,7 +166,7 @@ def solve_LM(nodes: dict, edges: list) -> np.ndarray:
         update_size = np.linalg.norm(del_x)
         possible_cost = compute_cost(update_state(state, del_x), edges)
         if possible_cost < curr_cost:
-            scale *= 0.5
+            scale *= 0.25
             state = update_state(state, del_x)
             curr_cost = possible_cost
             if update_size < 1e-3:
@@ -175,7 +176,7 @@ def solve_LM(nodes: dict, edges: list) -> np.ndarray:
 
         dt = time.time() - start
 
-        print(f"Current norm of del_x: {update_size} and time taken: {dt}")
+        print(f"update size: {update_size}, scale: {scale}, dt: {dt}")
 
     return state
 
@@ -378,69 +379,14 @@ def pose(tx=0.0, ty=0.0, tz=0.0, yaw_deg=0.0):
     return T
 
 
-# nodes = {
-#    0: Node(pose=pose(0, 0, 0, 0)),
-#    1: Node(pose=pose(1, 0, 0, 0)),
-#    2: Node(pose=pose(1, 0, 0, 90)),
-# }
-# T01 = pose(1, 0, 0, 0)
-# T12 = pose(0, 0, 0, 90)
-# W = np.eye(6)
-# edges = [
-#    Edge(from_id=0, to_id=1, measurement=T01, weight=W),
-#    Edge(from_id=1, to_id=2, measurement=T12, weight=W),
-# ]
-
-
-#
-# nodes = {
-#    0: Node(pose=rotz(0)),
-#    1: Node(pose=rotz(90)),
-#    2: Node(pose=rotz(180)),
-#    3: Node(pose=rotz(0)),
-# }
-#
-# W = np.eye(6)
-#
-# edges = [
-#    Edge(
-#        from_id=0,
-#        to_id=1,
-#        measurement=rotz(90),
-#        weight=W,
-#    ),
-#    Edge(
-#        from_id=1,
-#        to_id=2,
-#        measurement=rotz(90),
-#        weight=W,
-#    ),
-#    Edge(
-#        from_id=2,
-#        to_id=3,
-#        measurement=rotz(180),
-#        weight=W,
-#    ),
-#    Edge(
-#        from_id=3,
-#        to_id=0,
-#        measurement=rotz(0),
-#        weight=W,
-#    ),
-# ]
-#
-# state = solve_SE3(nodes, edges)
-#
-# extract_results(state)
-#
-g2o_file = "data/sphere_bignoise_vertex3.g2o"
+g2o_file = "data/sphere2500.g2o"
 
 node_map, edges = read_g2o_file(g2o_file)
 
 print(f"Number of nodes: {len(node_map.keys())}")
 
 state = solve_LM(node_map, edges)
-_, poses = extract_results(state)
+_, poses = extract_results(state, debug=False)
 
 fig = plt.figure()
 ax = fig.add_subplot(projection="3d")
@@ -449,10 +395,6 @@ x = []
 y = []
 z = []
 
-# for node in node_map.values():
-#    x.append(node.pose[0, -1])
-#    y.append(node.pose[1, -1])
-#    z.append(node.pose[2, -1])
 for pose in poses:
     x.append(pose[0])
     y.append(pose[1])
