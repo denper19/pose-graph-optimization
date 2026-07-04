@@ -127,6 +127,7 @@ def solve_LM(nodes: dict, edges: list) -> np.ndarray:
     for i, node in nodes.items():
         state[:, 4 * i : 4 * i + 4] = node.pose
 
+    iteration = 0
     converged = False
 
     scale = 1e-2
@@ -166,17 +167,24 @@ def solve_LM(nodes: dict, edges: list) -> np.ndarray:
         update_size = np.linalg.norm(del_x)
         possible_cost = compute_cost(update_state(state, del_x), edges)
         if possible_cost < curr_cost:
+            if np.linalg.norm(curr_cost - possible_cost) < 1e-3:
+                converged = True # no change in cost
             scale *= 0.25
             state = update_state(state, del_x)
             curr_cost = possible_cost
             if update_size < 1e-3:
                 converged = True
+
         else:
             scale *= 1.5
 
         dt = time.time() - start
 
-        print(f"update size: {update_size}, scale: {scale}, dt: {dt}")
+        print(
+            f"iteration: {iteration}, cost: {curr_cost}, update size: {update_size}, scale: {scale}, dt: {dt}"
+        )
+
+        iteration += 1
 
     return state
 
