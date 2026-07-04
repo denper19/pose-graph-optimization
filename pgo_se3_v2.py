@@ -64,7 +64,7 @@ def compute_SE3_jacobianA(error: LieAlgebraR6, measurement: Pose) -> Matrix6x6:
     adjoint = pin.SE3(T[:3, :3], T[:3, 3]).toActionMatrix()  # (6,6) numpy array
 
     left_jacobian = pin.Jexp6(
-        pin.Motion(error.flatten())
+        pin.Motion(-error.flatten())
     )  # shape (6,6) — Jacobian of exp at xi
 
     A = -inv(left_jacobian) @ adjoint
@@ -76,7 +76,7 @@ def compute_SE3_jacobianB(error: LieAlgebraR6) -> Matrix6x6:
     """
     Computes the derivative of the error function e_1_2 w.r.t to node2
     """
-    right_jacobian = pin.Jexp6(pin.Motion(-error.flatten()))
+    right_jacobian = pin.Jexp6(pin.Motion(error.flatten()))
 
     B = inv(right_jacobian)
 
@@ -95,6 +95,87 @@ def update_state(state: np.ndarray, dx: np.ndarray) -> np.ndarray:
         T_i = state[:, i * 4 : i * 4 + 4]  # (4,4)
         xi_i = dx[i]  # (6,)
         state[:, i * 4 : i * 4 + 4] = T_i @ pin.exp6(pin.Motion(xi_i)).homogeneous
+
+    return state
+
+
+def compute_cost(states, edges) -> float:
+
+    error = 0
+    for edge in edges:
+        id1, id2 = edge.from_id, edge.to_id
+        pose1 = states[:, id1 * 4 : id1 * 4 + 4]
+        pose2 = states[:, id2 * 4 : id2 * 4 + 4]
+        se3_err = compute_SE3_error(pose1, pose2, edge.measurement)
+        error += se3_err.T @ edge.weight @ se3_err
+    return error
+
+
+def solve_LM(nodes: dict, edges: list) -> np.ndarray:
+    """
+    Solves PGO for nodes and edges in SE(3)
+    """
+    import time
+
+    print("Started Optimization using Gauss-Newton")
+
+    N = len(nodes)
+
+    state = np.zeros(shape=(4, N * 4))
+
+    for i, node in nodes.items():
+        state[:, 4 * i : 4 * i + 4] = node.pose
+
+    converged = False
+
+    scale = 1e-2
+    curr_cost = np.inf
+
+    while not converged:
+
+        H = np.zeros(shape=(6 * N, 6 * N))
+        b = np.zeros(shape=(6 * N, 1))
+
+        start = time.time()
+
+        for edge in edges:
+
+            i = edge.from_id
+            j = edge.to_id
+
+            pose_i = state[:, i * 4 : i * 4 + 4]
+            pose_j = state[:, j * 4 : j * 4 + 4]
+            error = compute_SE3_error(pose_i, pose_j, edge.measurement)
+
+            A = compute_SE3_jacobianA(error, edge.measurement)
+            B = compute_SE3_jacobianB(error)
+
+            H[i * 6 : i * 6 + 6, i * 6 : i * 6 + 6] += A.T @ edge.weight @ A
+            H[i * 6 : i * 6 + 6, j * 6 : j * 6 + 6] += A.T @ edge.weight @ B
+            H[j * 6 : j * 6 + 6, i * 6 : i * 6 + 6] += B.T @ edge.weight @ A
+            H[j * 6 : j * 6 + 6, j * 6 : j * 6 + 6] += B.T @ edge.weight @ B
+
+            b[i * 6 : i * 6 + 6] += A.T @ edge.weight @ error
+            b[j * 6 : j * 6 + 6] += B.T @ edge.weight @ error
+
+        H[0:6, 0:6] += np.eye(6)  # fix/anchor first node
+
+        I = np.eye(6 * N)
+        del_x = np.linalg.solve(H + scale * I, -b)
+        update_size = np.linalg.norm(del_x)
+        possible_cost = compute_cost(update_state(state, del_x), edges)
+        if possible_cost < curr_cost:
+            scale *= 0.5
+            state = update_state(state, del_x)
+            curr_cost = possible_cost
+            if update_size < 1e-3:
+                converged = True
+        else:
+            scale *= 1.5
+
+        dt = time.time() - start
+
+        print(f"Current norm of del_x: {update_size} and time taken: {dt}")
 
     return state
 
@@ -199,7 +280,7 @@ def get_pose_from_text(text: list) -> Pose:
 
     trans = np.array([tx, ty, tz])
 
-    rot = pin.Quaternion(qx, qy, qz, qw).toRotationMatrix()  # (3,3)
+    rot = pin.Quaternion(qw, qx, qy, qz).toRotationMatrix()  # (3,3)
 
     pose = np.eye(4)
     pose[0:3, -1] = trans
@@ -352,12 +433,14 @@ def pose(tx=0.0, ty=0.0, tz=0.0, yaw_deg=0.0):
 #
 # extract_results(state)
 #
-g2o_file = "sphere2500.g2o"
+g2o_file = "data/sphere_bignoise_vertex3.g2o"
 
 node_map, edges = read_g2o_file(g2o_file)
 
 print(f"Number of nodes: {len(node_map.keys())}")
-solve_SE3(node_map, edges)
+
+state = solve_LM(node_map, edges)
+_, poses = extract_results(state)
 
 fig = plt.figure()
 ax = fig.add_subplot(projection="3d")
@@ -366,16 +449,20 @@ x = []
 y = []
 z = []
 
-for node in node_map.values():
-    x.append(node.pose[0, -1])
-    y.append(node.pose[1, -1])
-    z.append(node.pose[2, -1])
+# for node in node_map.values():
+#    x.append(node.pose[0, -1])
+#    y.append(node.pose[1, -1])
+#    z.append(node.pose[2, -1])
+for pose in poses:
+    x.append(pose[0])
+    y.append(pose[1])
+    z.append(pose[2])
 
 ax.scatter(x, y, z)
 
 # for edge in edges:
-#    node1 = node_map[edge.start]
-#    node2 = node_map[edge.end]
+#    node1 = node_map[edge.from_id]
+#    node2 = node_map[edge.to_id]
 #    ax.plot([node1.tx, node2.tx], [node1.ty, node2.ty], [node1.tz, node2.tz], c="g")
 
 ax.set_aspect("equal")
