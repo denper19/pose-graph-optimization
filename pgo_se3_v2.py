@@ -168,16 +168,17 @@ def solve_LM(nodes: dict, edges: list) -> np.ndarray:
         possible_cost = compute_cost(update_state(state, del_x), edges)
         if possible_cost < curr_cost:
             if np.linalg.norm(curr_cost - possible_cost) < 1e-3:
-                converged = True # no change in cost
-            scale *= 0.25
+                converged = True  # no change in cost
+            scale = max(0.25 * scale, 1e-8)
             state = update_state(state, del_x)
             curr_cost = possible_cost
             if update_size < 1e-3:
                 converged = True
-
         else:
             scale *= 1.5
-
+            if scale > 1e5:
+                print("Failed to converge, scale too large")
+                break
         dt = time.time() - start
 
         print(
@@ -387,7 +388,7 @@ def pose(tx=0.0, ty=0.0, tz=0.0, yaw_deg=0.0):
     return T
 
 
-g2o_file = "data/sphere2500.g2o"
+g2o_file = "data/cubicle.g2o"
 
 node_map, edges = read_g2o_file(g2o_file)
 
