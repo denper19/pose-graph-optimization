@@ -500,7 +500,7 @@ def pose(tx=0.0, ty=0.0, tz=0.0, yaw_deg=0.0):
     return T
 
 
-g2o_file = "data/garage.g2o"
+g2o_file = "data/sphere_bignoise_vertex3.g2o"
 
 node_map, edges = read_g2o_file(g2o_file)
 
@@ -516,10 +516,15 @@ x = []
 y = []
 z = []
 
+#for node in node_map.values():
+#    x.append(node.pose[0, -1])
+#    y.append(node.pose[1, -1])
+#    z.append(node.pose[2, -1])
+#
 for pose in poses:
-    x.append(pose[0])
-    y.append(pose[1])
-    z.append(pose[2])
+   x.append(pose[0])
+   y.append(pose[1])
+   z.append(pose[2])
 
 ax.scatter(x, y, z)
 
