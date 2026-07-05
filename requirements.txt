@@ -1,3 +1,15 @@
-numpy
-matplotlib
-scipy
+# Pinned below 2.0: scikit-sparse 0.4.x and pin (via eigenpy) predate numpy 2's
+# ABI break; numpy 1.26.4 is the last 1.x and works with everything below.
+numpy==1.26.4
+
+# scipy compatible with numpy 1.26 (scipy>=1.14 requires numpy>=2 — avoid)
+scipy==1.11.4
+
+# Last scikit-sparse release targeting SuiteSparse 5.x headers.
+# REQUIRES system package first:  sudo apt install libsuitesparse-dev
+scikit-sparse==0.4.12
+
+# Pinocchio (SE(3)/Lie group ops) — pip wheel bundles eigenpy/hpp-fcl
+pin==2.7.0
+
+matplotlib==3.8.4

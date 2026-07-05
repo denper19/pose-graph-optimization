@@ -1,9 +1,5 @@
 """
 An implementation of pose graph optimization with loop closures from scratch
-
-Uses noisy-g2o-sphere data from  L. Carlone, R. Tron, K. Daniilidis, and F. Dellaert. Initialization Techniques for 3D SLAM: a Survey on Rotation Estimation and its Use in Pose Graph Optimization. In IEEE Intl. Conf. on Robotics and Automation (ICRA), pages 4597-4604, 2015.
-
-By Denver Pereira
 """
 
 from pathlib import Path
@@ -12,8 +8,10 @@ from typing import Annotated
 import matplotlib.pyplot as plt
 import numpy as np
 import pinocchio as pin
+import scipy.sparse as sp
 from attrs import define
 from numpy.linalg import inv
+from sksparse.cholmod import cholesky
 
 Pose = Annotated[np.ndarray[tuple[int, int], np.dtype[np.float64]], "(4,4)"]
 Matrix6x6 = Annotated[np.ndarray[tuple[int, int], np.dtype[np.float64]], "(6,6)"]
@@ -112,30 +110,120 @@ def compute_cost(states, edges) -> float:
     return error
 
 
+def chordal_initialization(nodes, edges):
+    """ """
+    N = len(nodes)
+
+    rr, cc = np.meshgrid(np.arange(3), np.arange(3), indexing="ij")
+    I3 = np.eye(3)
+    rows, cols, vals = [], [], []
+    b = np.zeros((3 * N, 3))  # before the edge loop
+
+    def add(r0, c0, blk):
+        rows.append((r0 + rr).ravel())
+        cols.append((c0 + cc).ravel())
+        vals.append(blk.ravel())
+
+    for edge in edges:
+        i, j = edge.from_id, edge.to_id
+        Z = edge.measurement[:3, :3]
+        add(3 * i, 3 * i, I3)  # node i's degree +1
+        add(3 * j, 3 * j, I3)  # node j's degree +1
+        add(3 * i, 3 * j, -Z)  # coupling i→j
+        add(3 * j, 3 * i, -Z.T)  # coupling j→i — the "reverse edge" is just
+
+    add(0, 0, I3)
+    b[0:3] = nodes[0].pose[:3, :3].T
+
+    H = sp.coo_matrix(
+        (np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))),
+        shape=(3 * N, 3 * N),
+    ).tocsc()
+
+    X = cholesky(H)(b)
+
+    rotations = np.empty((N, 3, 3))
+    for k in range(N):
+        M = X[3 * k : 3 * k + 3].T  # undo the transpose convention
+        U, _, Vt = np.linalg.svd(M)
+        rotations[k] = U @ np.diag([1.0, 1.0, np.linalg.det(U @ Vt)]) @ Vt
+
+    rows, cols, vals = [], [], []
+    g = np.zeros((3 * N, 1))
+
+    for edge in edges:
+        i, j = edge.from_id, edge.to_id
+        c = (rotations[i] @ edge.measurement[:3, 3]).reshape(3, 1)
+        add(3 * i, 3 * i, I3)
+        add(3 * j, 3 * j, I3)
+        add(3 * i, 3 * j, -I3)
+        add(3 * j, 3 * i, -I3)
+        g[3 * i : 3 * i + 3] -= c
+        g[3 * j : 3 * j + 3] += c
+
+    add(0, 0, I3)
+    g[0:3] += nodes[0].pose[:3, 3].reshape(3, 1)
+
+    Ht = sp.coo_matrix(
+        (np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))),
+        shape=(3 * N, 3 * N),
+    ).tocsc()
+
+    t = cholesky(Ht)(g).reshape(N, 3)
+
+    state = np.zeros((4, 4 * N))
+    for k in range(N):
+        T = np.eye(4)
+        T[:3, :3] = rotations[k]
+        T[:3, 3] = t[k]
+        state[:, 4 * k : 4 * k + 4] = T
+    return state
+
+
 def solve_LM(nodes: dict, edges: list) -> np.ndarray:
     """
     Solves PGO for nodes and edges in SE(3)
     """
     import time
 
-    print("Started Optimization using Gauss-Newton")
+    print("Started Optimization using LM")
 
     N = len(nodes)
 
-    state = np.zeros(shape=(4, N * 4))
+    state = chordal_initialization(nodes, edges)
+    # state = np.zeros(shape=(4, N * 4))
 
-    for i, node in nodes.items():
-        state[:, 4 * i : 4 * i + 4] = node.pose
+    # for i, node in nodes.items():
+    #    state[:, 4 * i : 4 * i + 4] = node.pose
+
+    rr, cc = np.meshgrid(np.arange(6), np.arange(6), indexing="ij")
 
     iteration = 0
     converged = False
-
     scale = 1e-2
     curr_cost = np.inf
 
+    # 1. ID contiguity — my top suspect on a new 5750-node file
+    ids = sorted(nodes.keys())
+    print("ids:", ids[0], "...", ids[-1], "count:", len(ids))
+    assert ids == list(range(len(ids))), "IDs not contiguous — remap needed!"
+
+    prev_possible_cost = np.inf
+    # 3. PSD weights (once, after parsing)
+    for k, e in enumerate(edges):
+        w = np.linalg.eigvalsh(e.weight).min()
+        if w < -1e-9:
+            print(f"edge {k}: indefinite weight, min eig {w}")
+
     while not converged:
 
-        H = np.zeros(shape=(6 * N, 6 * N))
+        rows, cols, vals = [], [], []
+
+        def add(r0, c0, blk):
+            rows.append((r0 + rr).ravel())
+            cols.append((c0 + cc).ravel())
+            vals.append(blk.ravel())
+
         b = np.zeros(shape=(6 * N, 1))
 
         start = time.time()
@@ -152,22 +240,40 @@ def solve_LM(nodes: dict, edges: list) -> np.ndarray:
             A = compute_SE3_jacobianA(error, edge.measurement)
             B = compute_SE3_jacobianB(error)
 
-            H[i * 6 : i * 6 + 6, i * 6 : i * 6 + 6] += A.T @ edge.weight @ A
-            H[i * 6 : i * 6 + 6, j * 6 : j * 6 + 6] += A.T @ edge.weight @ B
-            H[j * 6 : j * 6 + 6, i * 6 : i * 6 + 6] += B.T @ edge.weight @ A
-            H[j * 6 : j * 6 + 6, j * 6 : j * 6 + 6] += B.T @ edge.weight @ B
+            add(6 * i, 6 * i, A.T @ edge.weight @ A)
+            add(6 * i, 6 * j, A.T @ edge.weight @ B)
+            add(6 * j, 6 * i, B.T @ edge.weight @ A)
+            add(6 * j, 6 * j, B.T @ edge.weight @ B)
 
             b[i * 6 : i * 6 + 6] += A.T @ edge.weight @ error
             b[j * 6 : j * 6 + 6] += B.T @ edge.weight @ error
 
-        H[0:6, 0:6] += np.eye(6)  # fix/anchor first node
+        add(0, 0, np.eye(6))  # fix/anchor first node
+        # construct H
+        H = sp.coo_matrix(
+            (np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))),
+            shape=(6 * N, 6 * N),
+        ).tocsc()
 
-        I = np.eye(6 * N)
-        del_x = np.linalg.solve(H + scale * I, -b)
+        # 2. NaN/Inf in the assembled system (add right after H is built, iteration 0)
+        # print("H finite:", np.isfinite(H.data).all(), "b finite:", np.isfinite(b).all())
+
+        H = H + scale * sp.identity(6 * N, format="csc")
+
+        from scipy.sparse.linalg import spsolve
+
+        # del_x = spsolve(H, -b.ravel())
+        factor = cholesky(H, beta=scale)
+        del_x = factor(-b.ravel())
+
         update_size = np.linalg.norm(del_x)
         possible_cost = compute_cost(update_state(state, del_x), edges)
-        if possible_cost < curr_cost:
-            if np.linalg.norm(curr_cost - possible_cost) < 1e-3:
+
+        if (prev_possible_cost - possible_cost) < 1e-3:
+            break
+
+        if possible_cost <= curr_cost:
+            if abs(curr_cost - possible_cost) < 1e-3:
                 converged = True  # no change in cost
             scale = max(0.25 * scale, 1e-8)
             state = update_state(state, del_x)
@@ -179,6 +285,8 @@ def solve_LM(nodes: dict, edges: list) -> np.ndarray:
             if scale > 1e5:
                 print("Failed to converge, scale too large")
                 break
+
+        prev_possible_cost = possible_cost
         dt = time.time() - start
 
         print(
@@ -331,6 +439,8 @@ def read_g2o_file(filepath: str):
     if not file.exists():
         raise ValueError("[Err] File not found")
 
+    print(f"Loaded file {filepath}")
+
     with file.open() as f:
 
         for line in f:
@@ -347,6 +457,8 @@ def read_g2o_file(filepath: str):
                 second = int(text[2])
                 pose = get_pose_from_text(text=text[3:10])
                 info_mat = get_information_matrix(text=text[10:31])
+                if second == 2 or first == 2:
+                    print(info_mat)
                 edge = Edge(
                     from_id=first, to_id=second, measurement=pose, weight=info_mat
                 )
@@ -388,7 +500,7 @@ def pose(tx=0.0, ty=0.0, tz=0.0, yaw_deg=0.0):
     return T
 
 
-g2o_file = "data/cubicle.g2o"
+g2o_file = "data/garage.g2o"
 
 node_map, edges = read_g2o_file(g2o_file)
 
@@ -419,41 +531,3 @@ ax.scatter(x, y, z)
 ax.set_aspect("equal")
 
 plt.show()
-
-## def main():
-##
-##    pose1 = np.eye(4)
-##    node1 = Node(pose=pose1)
-##
-##    pose2 = np.eye(4)
-##    pose2[0, -1] = 1
-##    node2 = Node(pose=pose2)
-##
-##    pose3 = np.eye(4)
-##    pose3[0, -1] = 1
-##    node3 = Node(pose=pose3)
-##
-##    nodes = {}
-##    nodes[0] = node1
-##    nodes[1] = node2
-##    nodes[2] = node3
-##
-##    edge_pose1 = np.eye(4)
-##    edge_pose1[0, -1] = 1
-##    edge_weight1 = np.eye(6)
-##    edge1 = Edge(from_id=0, to_id=1, measurement=edge_pose1, weight=edge_weight1)
-##
-##    edge_pose2 = np.eye(4)
-##    edge_pose2[0, -1] = 1
-##    edge_weight2 = np.eye(6)
-##    edge2 = Edge(from_id=1, to_id=2, measurement=edge_pose2, weight=edge_weight2)
-##
-##    edges = [edge1, edge2]
-##
-##    state = solve_SE3(nodes, edges)
-##
-##    extract_results(state)
-##
-##
-## if __name__ == "__main__":
-##    main()
